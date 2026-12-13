@@ -1,0 +1,9 @@
+# 원본·가공 데이터 (용량 큼, tools/ 스크립트로 다시 만들 수 있음)
+data/
+# 도로 타일 (약 600 MB, tools/build_roads.py 로 다시 만듦)
+roads/
+# 시험 빌드 매니페스트
+exports/roads_manifest_test.json
+__pycache__/
+*.pyc
+*.pkl

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>REAL SEOUL — 지형 타일 뷰어</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #b9c7d3; font-family: system-ui, sans-serif; }
+  canvas { display: block; touch-action: none; }
+  #hud { position: fixed; left: 8px; top: 8px; padding: 8px 10px; background: rgba(20, 26, 32, .72); color: #e8eef2;
+         font-size: 12px; line-height: 1.5; border-radius: 6px; white-space: pre; pointer-events: none; }
+  #credit { position: fixed; right: 8px; bottom: 6px; color: #2c3640; font-size: 10px; max-width: 70vw; text-align: right; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">불러오는 중…</div>
+<div id="credit">지형: Copernicus DEM GLO-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the European Union and ESA · 하천: 기후에너지환경부 하천 공간정보·제방 · 하천·도로: © OpenStreetMap contributors (ODbL)</div>
+<script type="module" src="./terrain_viewer.js?v=4"></script>
+<script type="module" src="./roads_walk.js?v=8"></script>
+</body>
+</html>
