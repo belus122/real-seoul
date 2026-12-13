@@ -64,7 +64,8 @@ BRIDGE_CLEAR = 6.5              # 고가 1층 높이 (m) — 추정
 UNDER_CLEAR = {'car': 6.0, 'ped': 3.2}   # 아래 도로를 넘는 상판 최소 높이 (통과 높이 4.5 m + 상판 두께, 보행 2.5 m + 두께)
 WATER_CLEAR = 10.0              # 한강 등 넓은 수면 위 교량 높이 — 추정
 WATER_CLEAR_SMALL = 2.5         # 지천·소하천 위 교량 높이 — 추정
-WATER_FLOOR = 1.5               # 어떤 교량도 수면 + 1.5 m 아래로 내려가지 않음 (지상 도로는 + 0.6 m)
+WATER_FLOOR = 1.5               # 수면 위 교량의 권장 최소 높이 (수면 + 1.5 m) — 램프 경사 상한과 충돌하면 양보하는 '연한' 하한
+WATER_MIN = 0.3                 # 수면 위 교량의 '절대' 하한 (수면 + 0.3 m): 상한·고정 노드·아래 도로 통과 높이보다 우선 (지상 도로는 + 0.6 m)
 WIDE_WATER = 150.0              # 연속 수면 구간이 이보다 길면 넓은 수면
 RAMP = {'car': 0.06, 'ped': 0.10}
 RAMP_EASE = 30.0                # 접속부 종단곡선 길이 (m): 경사가 0에서 RAMP 까지 서서히 커짐
@@ -335,6 +336,8 @@ def bed_profiles(ways, degree, terrain, water, wtop):
     수면 위 표본은 관측에서 빼고(물가 도로가 수면으로 끌려 내려가지 않게), 수면 위 표본은 수면 + 0.6 m 아래로 내리지 않는다.
     반환: {way id: {'s','h'}}, {node: 기준면 높이}, 통계"""
     ground = [w for w in ways if not w.get('elev') and not w['tunnel']]
+    if not ground:
+        return {}, {}, {'stations': 0, 'roughness_rms_2nd_diff_m': {}}
     node_ids = {}
     seg_s, seg_node = [], []          # 도로별 표본 위치, 표본별 노드 ID(-1 = 내부 표본)
     for w in ground:
@@ -541,6 +544,8 @@ class WaterLevel:
             nv = struct.unpack('<4sIII', b[:16])[2]
             a = np.frombuffer(b, '<f4', nv * 7, 16).reshape(-1, 7)
             pts.append(np.column_stack([e0 + a[:, 0], n1 - a[:, 1], a[:, 2]]).astype(np.float64))
+        if not pts:
+            raise RuntimeError(f'수면 메시 파일이 없습니다: {d}')
         v = np.unique(np.round(np.concatenate(pts), 1), axis=0)
         self.xy, self.h = v[:, :2], v[:, 2]
         self.tree = shapely.STRtree(shapely.points(self.xy))
@@ -551,9 +556,9 @@ class WaterLevel:
         if len(xy) == 0:
             return np.zeros(0)
         r = self.tree.query_nearest(shapely.points(xy), all_matches=False)
-        j = np.empty(len(xy), dtype=np.int64)
+        j = np.full(len(xy), -1, dtype=np.int64)       # NaN 좌표 등 결과가 없는 점은 쓰레기값 대신 NaN
         j[r[0]] = r[1]
-        return self.h[j]
+        return np.where(j >= 0, self.h[np.maximum(j, 0)], np.nan)
 
 
 def elevated_set(ways):
@@ -600,26 +605,36 @@ def elevated_set(ways):
 
 def deck_profiles(ways, terrain, water, wtop, bed):
     """교량·고가 종단 h(s) — 교량 사슬 전체를 한 그래프에서 푼다 (지상 기준면과 같은 감쇠 확산 + 제약).
-    · 지상 도로와 만나는 노드: 그 도로의 기준면 높이에 고정 (차도 교량은 차도에만 고정)
-    · 목표 높이: 고가(아래 도로를 넘거나 사슬이 길거나 2층 이상) = 지면 + 6.5 m × 층, 데크길 = 지면 + 0.6 m, 그 밖 = 지면 + 0.8 m
+    · 사슬 끝(교량 하나만 닿는 끝점)이 지상 도로와 만나면 그 도로의 기준면 높이에 고정 (차도 교량은 차도에만 고정).
+      지상 도로와 이어지지 않는 사슬 끝(고립 사슬 포함)은 끝 노드를 지면에 가상 고정 (허공에 6.5 m 높이로 끊기지 않게)
+    · 목표 높이: 고가(아래 도로를 넘거나 사슬이 길거나 2층 이상) = 지면 + 6.5 m × 층, 그 밖 = 지면 + 0.8 m
                  수면 위 = 수면 + 10 m(넓은 수면) / + 2.5 m(지천)
-    · 하한(강제): 수면 + 1.5 m, 아래 도로 기준면 + 통과 높이 → 다리가 물에 잠기거나 아래 도로를 뚫지 않는다
-    · 상한(강제): 접속 노드에서 거리 d 만큼 RAMP 경사 (처음 30 m 는 종단곡선으로 서서히) → IC 램프처럼 완만하게 오른다
+    · 하한: 수면 + 0.3 m (WATER_MIN, 절대 — 고정 노드·상한보다 우선), 수면 + 1.5 m 와 아래 도로 기준면 + 통과 높이 (상한과 충돌하면 상한이 우선)
+    · 상한(고가 사슬·차도 교량에만, 계단 제외): 접속 노드에서 거리 d 만큼 RAMP 경사 (처음 30 m 는 종단곡선으로 서서히)
+      → 모든 노드쌍에서 기울기 ≤ RAMP 가 되도록 립시츠 포락으로 정리하고, 수면 하한·고정 노드로 올라가는 쪽(하한 포락)은
+        상한을 같이 끌어올려 하한이 상한을 뚫고 올라 단차가 생기지 않게 한다. 고정 노드 자신이 수면 하한보다 낮으면 고정 높이를 올린다
     · 지면 = 횡단 13점 DSM 의 하위 10% (수면 표본 제외) — 건물·수목·고가 자신의 DSM 돌출을 피한다"""
     import heapq
     E = [w for w in ways if w.get('elev')]
+    if not E:
+        return {}, {'elevated_ways': 0, 'chains': 0, 'anchored_nodes': 0, 'virtual_anchors': 0, 'embankment_links': 0, 'boardwalks': 0,
+                    'road_crossing_floors': 0, 'deck_over_deck_crossings': 0, 'floor_shortfall_max_m': 0.0, 'floor_shortfall_share': 0.0,
+                    'deck_minus_water_min_m': None, 'max_grade': 0.0, 'grade_p99': 0.0, 'anchors_lifted_for_water': 0}
     ground = [w for w in ways if not w.get('elev') and not w['tunnel']]
     g_any, g_car = set(), set()
     for w in ground:
         g_any.update(w['nodes'])
         if w['car'] and not w['crossing']:
             g_car.update(w['nodes'])
-    e_cnt = defaultdict(int)
+    e_cnt = defaultdict(int)       # 노드에 닿는 교량 수
+    end_cnt = defaultdict(int)     # 그 노드를 끝점(첫·끝 노드)으로 가진 교량 수
     e_car = defaultdict(bool)
     for w in E:
         for n in set(w['nodes']):
             e_cnt[n] += 1
             e_car[n] |= w['car']
+        for n in {w['nodes'][0], w['nodes'][-1]}:
+            end_cnt[n] += 1
     # 사슬 (교량끼리 노드를 공유하는 묶음)
     par = list(range(len(E)))
     def find(a):
@@ -654,13 +669,17 @@ def deck_profiles(ways, terrain, water, wtop, bed):
         ks = [k for k, n in enumerate(nodes) if k == 0 or k == len(nodes) - 1 or e_cnt[n] >= 2 or n in g_any]
         anc_s = np.array([cum[k] for k in ks])
         base = np.linspace(0, L, max(1, int(math.ceil(L / BED_STEP))) + 1)
-        base = base[np.min(np.abs(base[:, None] - anc_s[None, :]), axis=1) > 0.5]
-        ss = np.sort(np.concatenate([base, anc_s]))
+        # 노드 표본 가까이(BED_STEP/2 안)의 일반 표본은 뺀다: 0.5 m 간격 표본쌍은 mm 단위 높이차도 경사 0.2 처럼 보이게 한다
+        base = base[np.min(np.abs(base[:, None] - anc_s[None, :]), axis=1) > BED_STEP / 2]
+        vals = np.concatenate([base, anc_s])
+        order = np.argsort(vals, kind='stable')
+        ss = vals[order]
+        pos = np.empty(len(order), dtype=np.int64)
+        pos[order] = np.arange(len(order))        # 노드마다 자기 표본을 따로 가진다 (좌표가 겹치는 두 노드가 한 표본을 다투지 않게)
         nid = np.full(len(ss), -1, dtype=np.int64)
-        for k in ks:
-            j = int(np.argmin(np.abs(ss - cum[k])))
+        for t, k in enumerate(ks):
             node_ids.setdefault(nodes[k], len(node_ids))
-            nid[j] = node_ids[nodes[k]]
+            nid[pos[len(base) + t]] = node_ids[nodes[k]]
         seg_s.append(ss)
         seg_node.append(nid)
     counts = np.array([len(x) for x in seg_s])
@@ -788,13 +807,28 @@ def deck_profiles(ways, terrain, water, wtop, bed):
     vmap = np.full(n_nodes, -1, dtype=np.int64)
     m = nid >= 0
     vmap[nid[m]] = var[m]
+    # 사슬 끝 = 교량 하나만 닿고(e_cnt == 1) 그 교량의 첫·끝 노드인 곳. e_cnt == 1 만으로는 한 교량의 '중간' 노드
+    # (상판 중간에 붙은 계단·샛길)도 걸려 상판을 지면으로 끌어내린다
+    chain_end = lambda n: e_cnt[n] == 1 and end_cnt[n] == 1
     for i in range(n_nodes):
         n = node_arr[i]
-        # 고정은 사슬의 끝(교량이 하나만 닿는 노드)에서만: 사슬 중간에 붙은 지상 길(계단·샛길)이 상판을 끌어내리지 않게
-        anchor = e_cnt[n] == 1 and ((n in g_car) or (n in g_any and not e_car[n]))
+        if vmap[i] < 0:
+            continue
+        anchor = chain_end(n) and ((n in g_car) or (n in g_any and not e_car[n]))
         if anchor and n in gnode_h:
             fixed[vmap[i]] = True
             fixv[vmap[i]] = gnode_h[n] + OFF['carriageway']
+    # 지상과 이어지지 않는 사슬 끝(차도 교량이 보행길에만 닿거나 터널·자료 밖으로 끝남, 끝이 둘 다 그런 고립 사슬 포함):
+    # 고정 노드가 없으면 그 방향에는 경사 상한이 퍼지지 않아 상판이 목표 높이(지면 + 6.5 m)로 허공에 끊기거나 끝에서 가파르게 올라간다
+    # → 끝 노드를 닿는 지상 도로의 기준면(없으면 주변 지면)에 가상 고정해 램프로 내려오게 한다
+    n_virtual = 0
+    for i in range(n_nodes):
+        n, v = node_arr[i], vmap[i]
+        if v < 0 or fixed[v] or not chain_end(n):
+            continue
+        fixed[v] = True
+        fixv[v] = (gnode_h[n] if n in gnode_h else gvar[v]) + OFF['carriageway']
+        n_virtual += 1
     # 간선
     same = wi[1:] == wi[:-1]
     ea, eb = var[:-1][same], var[1:][same]
@@ -802,13 +836,47 @@ def deck_profiles(ways, terrain, water, wtop, bed):
     f = np.array([np.clip((w['width'] / 8.0) ** 2, 0.25, 16.0) for w in E])
     ew = f[wi[:-1][same]] / ds
     deg_w = np.bincount(ea, ew, nvar) + np.bincount(eb, ew, nvar)
-    # 상한: 고정 노드에서 경사 RAMP (종단곡선 포함). 차도·보행 사슬별 경사
+    # 경사 상한은 고가 사슬과 차도 교량에만: 산책로의 낮은 다리·계단은 지면을 따라 가파를 수 있다.
+    # 사슬 전체(viaduct)가 아니라 간선(교량)별로 판정하고 계단은 제외 — 육교 계단이 램프 경사로 묶여 상판이 끌려 내려오지 않게.
+    # 상한은 이런 간선으로만 전파한다 (계단 위는 새로 시작).
+    way_capped = np.array([bool(w['car'] or (viaduct[k] and w['hw'] != 'steps')) for k, w in enumerate(E)])
+    capped = np.zeros(nvar, bool)
+    np.logical_or.at(capped, var, way_capped[wi])
     slope_v = np.full(nvar, RAMP['ped'])
     np.minimum.at(slope_v, var, np.where(np.array([w['car'] for w in E])[wi], RAMP['car'], RAMP['ped']))
     nbr = defaultdict(list)
-    for a_, b_, d_ in zip(ea.tolist(), eb.tolist(), ds.tolist()):
+    ce = way_capped[wi[:-1][same]]
+    for a_, b_, d_ in zip(ea[ce].tolist(), eb[ce].tolist(), ds[ce].tolist()):
         nbr[a_].append((b_, d_))
         nbr[b_].append((a_, d_))
+
+    def lipschitz(vals, lower):
+        """vals 의 기울기-slope_v 포락. lower=False: min_u(vals_u + s·d) (상한을 모든 이웃과 매끄럽게),
+        lower=True: max_u(vals_u − s·d) (하한이 요구하는 높이를 이웃으로 번지게). 상한이 간선별로 따로 풀리면서 생기는
+        단차(만나는 두 파면의 종단곡선 차 최대 slope·15 m)를 없앤다"""
+        sg = -1.0 if lower else 1.0
+        best_ = sg * np.asarray(vals, dtype=float)
+        hp = [(best_[i], int(i)) for i in np.nonzero(np.isfinite(best_))[0]]
+        heapq.heapify(hp)
+        while hp:
+            k_, v_ = heapq.heappop(hp)
+            if k_ > best_[v_] + 1e-9:
+                continue
+            for u_, dd_ in nbr[v_]:
+                nk_ = k_ + slope_v[u_] * dd_
+                if nk_ < best_[u_] - 1e-9:
+                    best_[u_] = nk_
+                    heapq.heappush(hp, (nk_, int(u_)))
+        return sg * best_
+
+    # 수면 하한(절대): 수면 + WATER_MIN. 램프로 오를 수 있게 이웃에 번지는 하한 포락 lo_w 를 만들고, 고정 노드가 그보다 낮으면 올린다
+    # (지면이 수면보다 낮은 물가에서 접속 노드를 지면에 고정하면 상판이 물에 잠기거나 몇 m 를 한 걸음에 올라야 한다)
+    wfloor = np.full(nvar, -np.inf)
+    np.maximum.at(wfloor, var, np.where(c_in, wt + WATER_MIN, -np.inf))
+    lo_w = np.where(capped, lipschitz(wfloor, True), wfloor)
+    lifted = fixed & (lo_w > fixv + 1e-9)
+    fixv = np.where(fixed, np.maximum(fixv, lo_w), fixv)
+    # 상한: 고정 노드에서 경사 RAMP (종단곡선 포함)
     best = np.full(nvar, np.inf)
     bd = np.zeros(nvar)
     bA = np.zeros(nvar)
@@ -831,15 +899,18 @@ def deck_profiles(ways, terrain, water, wtop, bed):
                 heapq.heappush(heap, (nk, d + dd, u))
     ease = np.where(bd < RAMP_EASE, slope_v * bd ** 2 / (2 * RAMP_EASE), slope_v * (bd - RAMP_EASE / 2))
     cap = np.where(np.isfinite(best), bA + ease, np.inf)
-    # 상한(램프 경사)은 고가 사슬과 차도 교량에만: 산책로의 낮은 다리·계단은 지면을 따라 가파를 수 있다
-    capped = np.zeros(nvar, bool)
-    np.logical_or.at(capped, var, (viaduct | np.array([w['car'] for w in E]))[wi])
-    cap = np.where(capped, cap, np.inf)
-    # 하한은 접속 노드에서 램프로 오를 수 있는 높이까지만 (원본의 교량 구간이 짧아 물리적으로 불가능한 곳에서 단차가 생기지 않게)
+    cap = lipschitz(cap, False)
+    # 서로 다른 높이의 고정 노드 사이에서 상한이 반대편 고정 노드보다 낮아지지 않게 (고정 노드·수면 하한에서 내려가는 기울기도 RAMP 이하)
+    lo = lipschitz(np.maximum(wfloor, np.where(fixed, fixv, -np.inf)), True)
+    cap = np.where(capped, np.maximum(cap, lo), np.inf)
+    # 아래 도로 통과 높이 등 나머지 하한은 접속 노드에서 램프로 오를 수 있는 높이까지만 (원본의 교량 구간이 짧아 물리적으로 불가능한 곳에서 단차가 생기지 않게)
     floor_req = floor.copy()
-    wfloor = np.full(nvar, -np.inf)
-    np.maximum.at(wfloor, var, np.where(c_in, wt + 0.3, -np.inf))
-    floor = np.maximum(np.minimum(floor, cap), wfloor)     # 수면 + 0.3 m 는 어떤 경우에도 지킴
+    # lo ≥ wfloor: 수면 + 0.3 m 는 어떤 경우에도 지키고, 고정 노드로 내려가는 기울기도 RAMP 이하로 묶는다 (cap ≥ lo 라 상한과 충돌하지 않는다)
+    def with_ramp(fl):
+        """하한 fl 을 램프 기울기로 이웃에 번지게 한다 (하한 고원에서 내려오는 쪽도 RAMP 이하). 상한이 이미 립시츠라 상한을 넘지 않는다"""
+        fl = np.maximum(np.minimum(fl, cap), lo)
+        return np.where(capped, lipschitz(fl, True), fl)
+    floor = with_ramp(floor)
     # 풀이
     alpha = 0.4 * (BED_STEP / DECK_SIGMA) ** 2 / BED_STEP
     init = np.where(dw > 0, data, np.where(np.isfinite(cap), cap, gvar + 0.8))
@@ -854,6 +925,10 @@ def deck_profiles(ways, terrain, water, wtop, bed):
             h = 0.3 * h + 0.7 * h_new
             h = np.maximum(np.minimum(h, cap), floor)
             h[fixed] = fixv[fixed]
+        # 마무리: 평활이 남긴 급경사(목표 높이가 갑자기 바뀌는 물가·고가 끝)를 램프 기울기 이하로 — 봉우리를 깎고 하한으로 다시 받친다
+        h = np.where(capped, lipschitz(h, False), h)
+        h = np.maximum(np.minimum(h, cap), floor)
+        h[fixed] = fixv[fixed]
         return h
     h = solve(h, floor, 1500)
     # 2단계: 아래층 교량을 넘는 위층 교량 하한
@@ -880,7 +955,7 @@ def deck_profiles(ways, terrain, water, wtop, bed):
         floor2 = np.full(nvar, -np.inf)
         np.maximum.at(floor2, var, st_floor2)
         floor_req = np.maximum(floor_req, floor2)
-        floor2 = np.maximum(np.minimum(floor2, cap), wfloor)
+        floor2 = with_ramp(floor2)
         h = solve(np.maximum(h, floor2), floor2, 800)
     hs = h[var]
     profiles = {}
@@ -893,13 +968,15 @@ def deck_profiles(ways, terrain, water, wtop, bed):
                              'ground': gb[a:b].astype(np.float32), 'over_water': c_in[a:b], 'embank': not w['bridge'],
                              'viaduct': bool(viaduct[k]), 'water': np.where(np.isfinite(wt[a:b]), wt[a:b], np.nan).astype(np.float32)}
     wmask = c_in & np.isfinite(wt)
-    stats = {'elevated_ways': len(E), 'chains': int(len(set(chain.tolist()))), 'anchored_nodes': int(fixed.sum()),
+    grades = np.abs(np.diff(hs)[same]) / ds if same.any() else np.zeros(1)
+    stats = {'elevated_ways': len(E), 'chains': int(len(set(chain.tolist()))), 'anchored_nodes': int(fixed.sum()) - n_virtual,
+             'virtual_anchors': n_virtual, 'anchors_lifted_for_water': int(lifted.sum()),
              'embankment_links': sum(1 for w in E if not w['bridge']), 'boardwalks': sum(1 for w in E if w['bridge_kind'] == 'boardwalk'),
              'road_crossing_floors': int(crosses_road.sum()), 'deck_over_deck_crossings': n2,
              'floor_shortfall_max_m': round(viol_floor, 3),
              'floor_shortfall_share': round(float(np.mean(short > 0.05)), 4) if fin.any() else 0.0,
              'deck_minus_water_min_m': round(float((hs - wt)[wmask].min()), 2) if wmask.any() else None,
-             'max_grade': round(float(np.max(np.abs(np.diff(hs)[same]) / ds)), 4)}
+             'max_grade': round(float(grades.max()), 4), 'grade_p99': round(float(np.percentile(grades, 99)), 4)}
     return profiles, stats
 
 
@@ -1320,6 +1397,7 @@ def process_tile(key):
     wall_n, wall_max, band_area = 0, 0.0, 0.0
     band_col = None
     hole = Polygon()
+    band = Polygon()
     if not G2.is_empty:
         allroad = unary_union([G2] + [g for _, _, g in decks])
         band = G2.buffer(BAND_W, quad_segs=2).difference(allroad).difference(water).intersection(tb)
@@ -1329,32 +1407,33 @@ def process_tile(key):
     wint = water.intersection(tb.buffer(10)).buffer(-8.0, quad_segs=2).intersection(tb)
     if not wint.is_empty:
         hole = unary_union([hole, wint]) if not hole.is_empty else wint
-        t_bd = split_triangulate(band, tris30)
-        if len(t_bd):
-            t_bd = ccw(t_bd)
-            p = t_bd.reshape(-1, 2)
-            uq, inv = np.unique(np.round(p, 2), axis=0, return_inverse=True)
-            P_ = shapely.points(uq)
-            dist = shapely.distance(P_, G2)
-            q = shapely.get_coordinates(shapely.shortest_line(P_, G2)).reshape(-1, 2, 2)[:, 1]
-            on_a = shapely.contains_xy(A.buffer(0.05), q[:, 0], q[:, 1]) if not A.is_empty else np.zeros(len(q), bool)
-            edge = np.where(on_a, bedf(q, True) + OFF['carriageway'], bedf(q, False) + OFF['sidewalk'])
-            if not LD.is_empty:
-                on_ld = shapely.distance(shapely.points(q), LD) < 0.05
-                if not G.is_empty:
-                    on_ld &= shapely.distance(shapely.points(q), G) > 0.05
-                if on_ld.any():
-                    edge[on_ld] = deck_h(q[on_ld])
-            tt = np.clip(dist / BAND_W, 0, 1)
-            tt = tt * tt * (3 - 2 * tt)
-            ys = np.stack([edge * (1 - tt) + terrain.height(l, uq[:, 0], uq[:, 1]) * tt for l in range(4)], -1)
-            gap = np.abs(edge - terrain.height(0, uq[:, 0], uq[:, 1]))[dist < 0.05]
-            if len(gap):
-                wall_n = int(np.sum(gap > WALL_GAP))
-                wall_max = float(gap.max())
-            inv = inv.reshape(-1)
-            mesh._push(p, ys[inv], KIND['slope'])
-            band_col = (t_bd, ys[inv][:, 0].reshape(-1, 3))
+    # 사면 띠 (수면이 없는 타일에서도 만든다)
+    t_bd = split_triangulate(band, tris30) if not band.is_empty else []
+    if len(t_bd):
+        t_bd = ccw(t_bd)
+        p = t_bd.reshape(-1, 2)
+        uq, inv = np.unique(np.round(p, 2), axis=0, return_inverse=True)
+        P_ = shapely.points(uq)
+        dist = shapely.distance(P_, G2)
+        q = shapely.get_coordinates(shapely.shortest_line(P_, G2)).reshape(-1, 2, 2)[:, 1]
+        on_a = shapely.contains_xy(A.buffer(0.05), q[:, 0], q[:, 1]) if not A.is_empty else np.zeros(len(q), bool)
+        edge = np.where(on_a, bedf(q, True) + OFF['carriageway'], bedf(q, False) + OFF['sidewalk'])
+        if not LD.is_empty:
+            on_ld = shapely.distance(shapely.points(q), LD) < 0.05
+            if not G.is_empty:
+                on_ld &= shapely.distance(shapely.points(q), G) > 0.05
+            if on_ld.any():
+                edge[on_ld] = deck_h(q[on_ld])
+        tt = np.clip(dist / BAND_W, 0, 1)
+        tt = tt * tt * (3 - 2 * tt)
+        ys = np.stack([edge * (1 - tt) + terrain.height(l, uq[:, 0], uq[:, 1]) * tt for l in range(4)], -1)
+        gap = np.abs(edge - terrain.height(0, uq[:, 0], uq[:, 1]))[dist < 0.05]
+        if len(gap):
+            wall_n = int(np.sum(gap > WALL_GAP))
+            wall_max = float(gap.max())
+        inv = inv.reshape(-1)
+        mesh._push(p, ys[inv], KIND['slope'])
+        band_col = (t_bd, ys[inv][:, 0].reshape(-1, 3))
     # 지형 구멍 마스크 (뷰어가 이 부분의 지형을 그리지 않음 → 지형보다 낮은 도로도 보임). 2 m/px, 행 0 = 북
     from PIL import Image, ImageDraw
     npx = int(RT / HOLE_RES)
@@ -1593,6 +1672,8 @@ PART_NAMES = {1: '북서 (은평·서대문·마포 북부)', 2: '북 (종로 �
 
 def split_parts(keys):
     """상세 타일을 10개 구역으로: 한강 축(타일 수 중앙값의 북/남)으로 나눈 뒤 각각 동서로 타일 수가 같게 5등분."""
+    if not len(keys):
+        return {i: [] for i in range(1, 11)}
     k = np.array(keys)
     ymid = np.median(k[:, 1])
     out = {}
@@ -1703,8 +1784,12 @@ def main():
     if args.parts:
         sel = []
         for tok in args.parts.split(','):
-            a_, _, b_ = tok.partition('-')
-            sel += list(range(int(a_), int(b_ or a_) + 1))
+            a_, _, b_ = tok.strip().partition('-')
+            lo_, hi_ = int(a_), int(b_ or a_)
+            if not (1 <= lo_ <= hi_ <= 10):
+                ap.error(f'--parts: 구역 번호는 1–10, 범위는 작은 수-큰 수: {tok!r}')
+            sel += list(range(lo_, hi_ + 1))
+        sel = list(dict.fromkeys(sel))
     else:
         sel = None
     pkl = os.path.join(out_root, '_worker_data.pkl')
@@ -1731,11 +1816,20 @@ def main():
                     json.dump({'part': pk, 'name': PART_NAMES[pk], 'keys': part_keys[pk], 'stats': pst}, f)
                 print(f'구역 {pk}/10 {PART_NAMES[pk]} 완료: 타일 {len(pst)}개 ({time.time() - t0:.0f}s)', flush=True)
             stats = []
+            done = []
             for pk in range(1, 11):
                 fp = os.path.join(parts_dir, f'part_{pk:02d}.json')
                 if os.path.exists(fp):
                     with open(fp, encoding='utf-8') as f:
-                        stats += json.load(f)['stats']
+                        pj = json.load(f)
+                    # 다른 --bbox·다른 타일 목록으로 만든 묵은 구역 파일은 합치지 않는다
+                    if [tuple(kk) for kk in pj['keys']] != [tuple(kk) for kk in part_keys[pk]]:
+                        print(f'  구역 {pk}: 이전 실행의 타일 목록이 달라 통계에서 제외 (다시 빌드 필요)')
+                        continue
+                    stats += pj['stats']
+                    done.append(pk)
+            if len(done) < 10:
+                print(f'  주의: 구역 {sorted(set(range(1, 11)) - set(done))} 의 통계가 없어 요약·매니페스트는 부분 결과입니다')
         far = [s for s in pool.imap_unordered(process_far, fkeys) if s]
     os.remove(pkl)
     print(f'타일 완료 {len(stats)}개 ({time.time() - t0:.0f}s)')
